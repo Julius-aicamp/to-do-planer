@@ -1,0 +1,287 @@
+import { useState, useEffect, useRef } from "react";
+
+// ---- Palette (Operator-Deck: warmer Anker-Sand, kühler Task-Periwinkle auf Tinte) ----
+const C = {
+  bg: "#0E1116",
+  surface: "#161A21",
+  surface2: "#1D222B",
+  line: "#282F39",
+  text: "#E8EBF0",
+  dim: "#98A1AE",
+  faint: "#69727E",
+  anchor: "#E9B872",
+  anchorBg: "rgba(233,184,114,0.11)",
+  anchorLine: "rgba(233,184,114,0.35)",
+  task: "#8C93F5",
+  taskBg: "rgba(140,147,245,0.11)",
+  taskLine: "rgba(140,147,245,0.4)",
+  danger: "#E06C75",
+};
+
+const WD_SHORT = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const WD_LONG = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
+
+const K = { routines: "wochendeck:routines", prefs: "wochendeck:prefs", plan: "wochendeck:plan" };
+
+const SEED_ROUTINES = [
+  { id: "r1", title: "Training", days: [0, 2, 4], start: "07:00", end: "08:00" },
+  { id: "r2", title: "Deep Work", days: [0, 1, 2, 3, 4], start: "09:00", end: "11:00" },
+  { id: "r3", title: "Content-Block", days: [1, 3], start: "14:00", end: "16:00" },
+];
+const DEFAULT_PREFS = { dayStart: "08:00", dayEnd: "18:00" };
+
+const uid = () => Math.random().toString(36).slice(2, 9);
+const toMin = (t) => { const [h, m] = t.split(":").map(Number); return h * 60 + m; };
+function mondayOf(d) { const x = new Date(d); const off = (x.getDay() + 6) % 7; x.setDate(x.getDate() - off); x.setHours(0, 0, 0, 0); return x; }
+const fmtDay = (d) => `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}`;
+
+async function sGet(key, fb) { try { const r = await window.storage.get(key); return r ? JSON.parse(r.value) : fb; } catch { return fb; } }
+async function sSet(key, val) { try { await window.storage.set(key, JSON.stringify(val)); } catch {} }
+
+export default function WochenDeck() {
+  const [tab, setTab] = useState("plan");
+  const [routines, setRoutines] = useState(SEED_ROUTINES);
+  const [prefs, setPrefs] = useState(DEFAULT_PREFS);
+  const [dump, setDump] = useState("");
+  const [plan, setPlan] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [ready, setReady] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [micErr, setMicErr] = useState("");
+  const recRef = useRef(null);
+  const monday = mondayOf(new Date());
+
+  useEffect(() => {
+    (async () => {
+      const [r, p, pl] = await Promise.all([
+        sGet(K.routines, SEED_ROUTINES), sGet(K.prefs, DEFAULT_PREFS), sGet(K.plan, null),
+      ]);
+      setRoutines(r); setPrefs(p); setPlan(pl); setReady(true);
+    })();
+  }, []);
+
+  const saveRoutines = (r) => { setRoutines(r); sSet(K.routines, r); };
+  const savePrefs = (p) => { setPrefs(p); sSet(K.prefs, p); };
+  const savePlan = (p) => { setPlan(p); sSet(K.plan, p); };
+
+  // ---- Voice (Web Speech API; Wispr Flow funktioniert eh direkt im Textfeld) ----
+  function toggleMic() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { setMicErr("Kein natives Mikro in diesem Fenster. Nutz Wispr Flow direkt ins Feld."); return; }
+    if (listening) { recRef.current && recRef.current.stop(); return; }
+    try {
+      const rec = new SR();
+      rec.lang = "de-DE"; rec.continuous = true; rec.interimResults = true;
+      let base = dump ? dump + " " : "";
+      rec.onresult = (e) => {
+        let fin = "";
+        for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) fin += e.results[i][0].transcript + " ";
+        if (fin) { base += fin; setDump(base.trimStart()); }
+      };
+      rec.onerror = (e) => { setListening(false); if (e.error === "not-allowed" || e.error === "service-not-allowed") setMicErr("Mikro blockiert. Nutz Wispr Flow direkt ins Feld."); };
+      rec.onend = () => setListening(false);
+      recRef.current = rec; rec.start(); setListening(true); setMicErr("");
+    } catch { setMicErr("Mikro nicht verfügbar. Nutz Wispr Flow direkt ins Feld."); }
+  }
+
+  // ---- KI baut die Woche ----
+  async function buildWeek() {
+    if (!dump.trim()) { setError("Schreib oder sprich erst rein, was diese Woche ansteht."); return; }
+    setLoading(true); setError("");
+    try {
+      const occupancy = WD_SHORT.map((_, d) => ({
+        day: d,
+        anker: routines.filter((r) => r.days.includes(d)).map((r) => ({ start: r.start, end: r.end, titel: r.title })),
+      }));
+      const system = "Du bist der Wochenplaner eines Solo-Unternehmers (Social-Media-Agentur). Du verteilst flexible Aufgaben realistisch in die freien Slots einer Woche, um fixe Anker herum. Antworte AUSSCHLIESSLICH mit einem JSON-Array, kein Fließtext, keine Markdown-Fences.";
+      const user = `Arbeitsfenster pro Tag: ${prefs.dayStart}–${prefs.dayEnd}.
+Fixe Anker pro Tag (0=Montag ... 6=Sonntag), diese sind belegt und dürfen NICHT überschrieben werden:
+${JSON.stringify(occupancy)}
+
+Braindump der flexiblen Aufgaben für diese Woche:
+"""${dump}"""
+
+Aufgabe: Erkenne die einzelnen Aufgaben, schätze pro Aufgabe eine sinnvolle Dauer, und platziere sie in freie Slots im Arbeitsfenster. Regeln: keine Überschneidung mit den fixen Ankern oder untereinander; Puffer lassen, nicht überfüllen; ähnliche Arbeit bündeln; über die Woche verteilen; Wochenende nur wenn nötig oder im Braindump gewünscht.
+
+Gib NUR dieses JSON-Array zurück:
+[{"day":0-6,"start":"HH:MM","end":"HH:MM","title":"kurzer Titel","note":"max 1 kurzer deutscher Satz"}]`;
+
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 1000, system, messages: [{ role: "user", content: user }] }),
+      });
+      const data = await res.json();
+      const txt = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      const clean = txt.replace(/```json/g, "").replace(/```/g, "").trim();
+      const s = clean.indexOf("["), e = clean.lastIndexOf("]");
+      const arr = JSON.parse(clean.slice(s, e + 1));
+      const placements = arr.filter((p) => typeof p.day === "number" && p.start && p.end && p.title);
+      savePlan({ createdAt: Date.now(), weekISO: monday.toISOString(), placements });
+    } catch {
+      setError("Konnte die Woche nicht bauen. Kurz warten und nochmal.");
+    }
+    setLoading(false);
+  }
+
+  function dayBlocks(d) {
+    const fixed = routines.filter((r) => r.days.includes(d)).map((r) => ({ ...r, type: "anchor" }));
+    const tasks = plan ? plan.placements.filter((p) => p.day === d).map((p) => ({ ...p, type: "task" })) : [];
+    return [...fixed, ...tasks].sort((a, b) => toMin(a.start) - toMin(b.start));
+  }
+
+  if (!ready) return <div style={{ background: C.bg, color: C.dim, padding: 40, fontFamily: "Inter, sans-serif" }}>Lädt…</div>;
+
+  return (
+    <div style={{ background: C.bg, color: C.text, minHeight: "100vh", fontFamily: "Inter, system-ui, sans-serif", padding: "22px 18px 60px" }}>
+      <style>{`@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap');
+        .wd-btn{transition:all .15s ease} .wd-btn:hover{filter:brightness(1.12)}
+        .wd-tf::placeholder{color:${C.faint}} @keyframes wdpulse{0%{opacity:1}50%{opacity:.35}100%{opacity:1}}
+        input[type=time]{color-scheme:dark}`}</style>
+
+      <div style={{ maxWidth: 760, margin: "0 auto" }}>
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 4, flexWrap: "wrap", gap: 8 }}>
+          <h1 style={{ fontFamily: "Space Grotesk, sans-serif", fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", margin: 0 }}>Wochen-Deck</h1>
+          <span style={{ fontFamily: "Space Mono, monospace", fontSize: 12, color: C.faint }}>
+            KW-Fenster {fmtDay(monday)}–{fmtDay(new Date(monday.getTime() + 6 * 864e5))}
+          </span>
+        </div>
+        <p style={{ color: C.dim, fontSize: 13.5, margin: "0 0 18px", maxWidth: 560 }}>
+          Anker einmal setzen, Woche reinsprechen, KI verteilt den Rest in die freien Slots.
+        </p>
+
+        {/* Tabs */}
+        <div style={{ display: "flex", gap: 6, marginBottom: 18 }}>
+          {[["plan", "Planen"], ["anker", "Anker"]].map(([k, label]) => (
+            <button key={k} onClick={() => setTab(k)} className="wd-btn"
+              style={{ fontFamily: "Space Grotesk, sans-serif", fontSize: 13.5, fontWeight: 600, padding: "8px 16px", borderRadius: 9, cursor: "pointer",
+                border: `1px solid ${tab === k ? C.taskLine : C.line}`, background: tab === k ? C.taskBg : "transparent", color: tab === k ? C.text : C.dim }}>
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {tab === "plan" ? (
+          <>
+            {/* Braindump */}
+            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 14, padding: 16, marginBottom: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <span style={{ fontFamily: "Space Mono, monospace", fontSize: 11, letterSpacing: "0.08em", color: C.faint, textTransform: "uppercase" }}>Was steht an?</span>
+                <button onClick={toggleMic} className="wd-btn"
+                  style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, fontWeight: 600, padding: "6px 12px", borderRadius: 8, cursor: "pointer",
+                    border: `1px solid ${listening ? C.taskLine : C.line}`, background: listening ? C.taskBg : "transparent", color: listening ? C.task : C.dim }}>
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: listening ? C.task : C.faint, animation: listening ? "wdpulse 1s infinite" : "none" }} />
+                  {listening ? "hört zu…" : "Sprechen"}
+                </button>
+              </div>
+              <textarea className="wd-tf" value={dump} onChange={(e) => setDump(e.target.value)} rows={4}
+                placeholder="z.B. Snackal A/B-Skripte, 3 Setting-Calls vorbereiten, Honoré Content-Batch, Outbound-Engine weiterbauen, Steuerkram für den Steuerberater…"
+                style={{ width: "100%", boxSizing: "border-box", background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 10,
+                  padding: "11px 13px", fontSize: 14, fontFamily: "Inter, sans-serif", resize: "vertical", outline: "none", lineHeight: 1.5 }} />
+              {micErr && <div style={{ color: C.faint, fontSize: 12, marginTop: 7 }}>{micErr}</div>}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 14, marginTop: 12, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <span style={{ fontSize: 12, color: C.faint }}>Fenster</span>
+                  <input type="time" value={prefs.dayStart} onChange={(e) => savePrefs({ ...prefs, dayStart: e.target.value })}
+                    style={{ background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 7, padding: "5px 7px", fontFamily: "Space Mono, monospace", fontSize: 12.5 }} />
+                  <span style={{ color: C.faint }}>–</span>
+                  <input type="time" value={prefs.dayEnd} onChange={(e) => savePrefs({ ...prefs, dayEnd: e.target.value })}
+                    style={{ background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 7, padding: "5px 7px", fontFamily: "Space Mono, monospace", fontSize: 12.5 }} />
+                </div>
+                <button onClick={buildWeek} disabled={loading} className="wd-btn"
+                  style={{ marginLeft: "auto", fontFamily: "Space Grotesk, sans-serif", fontWeight: 700, fontSize: 14, padding: "9px 20px", borderRadius: 10, cursor: loading ? "wait" : "pointer",
+                    border: "none", background: C.task, color: "#0E1116", opacity: loading ? 0.6 : 1 }}>
+                  {loading ? "baut…" : "Woche bauen"}
+                </button>
+              </div>
+              {error && <div style={{ color: C.danger, fontSize: 12.5, marginTop: 10 }}>{error}</div>}
+            </div>
+
+            {/* Week */}
+            {plan && (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                <button onClick={() => savePlan(null)} className="wd-btn" style={{ fontSize: 12, color: C.faint, background: "none", border: "none", cursor: "pointer" }}>Plan leeren</button>
+              </div>
+            )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {WD_LONG.map((name, d) => {
+                const blocks = dayBlocks(d);
+                const date = new Date(monday.getTime() + d * 864e5);
+                return (
+                  <div key={d} style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 13, overflow: "hidden" }}>
+                    <div style={{ display: "flex", alignItems: "baseline", gap: 9, padding: "11px 15px", borderBottom: blocks.length ? `1px solid ${C.line}` : "none" }}>
+                      <span style={{ fontFamily: "Space Grotesk, sans-serif", fontWeight: 600, fontSize: 14.5 }}>{name}</span>
+                      <span style={{ fontFamily: "Space Mono, monospace", fontSize: 11.5, color: C.faint }}>{fmtDay(date)}</span>
+                    </div>
+                    {blocks.length === 0 ? (
+                      <div style={{ padding: "10px 15px", color: C.faint, fontSize: 13, fontStyle: "italic" }}>frei</div>
+                    ) : (
+                      <div style={{ padding: "8px 12px", display: "flex", flexDirection: "column", gap: 6 }}>
+                        {blocks.map((b, i) => {
+                          const anc = b.type === "anchor";
+                          return (
+                            <div key={i} style={{ display: "flex", gap: 12, padding: "9px 11px", borderRadius: 9,
+                              background: anc ? C.anchorBg : C.taskBg, border: `1px solid ${anc ? C.anchorLine : C.taskLine}` }}>
+                              <span style={{ fontFamily: "Space Mono, monospace", fontSize: 12.5, color: anc ? C.anchor : C.task, whiteSpace: "nowrap", paddingTop: 1 }}>{b.start}–{b.end}</span>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>{b.title}</span>
+                                  <span style={{ fontFamily: "Space Mono, monospace", fontSize: 9.5, letterSpacing: "0.06em", textTransform: "uppercase", color: anc ? C.anchor : C.task, opacity: 0.85 }}>{anc ? "Anker" : "KI"}</span>
+                                </div>
+                                {b.note && <div style={{ fontSize: 12, color: C.dim, marginTop: 2 }}>{b.note}</div>}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          /* ---- Anker-Verwaltung ---- */
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <p style={{ color: C.dim, fontSize: 13, margin: "0 0 4px" }}>Deine fixen Blöcke aus dem Monatsplan. Einmal sauber setzen, dann plant die KI immer drumherum.</p>
+            {routines.map((r) => (
+              <div key={r.id} style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 13, padding: 14 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 11 }}>
+                  <input value={r.title} onChange={(e) => saveRoutines(routines.map((x) => x.id === r.id ? { ...x, title: e.target.value } : x))}
+                    style={{ flex: 1, background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 8, padding: "8px 11px", fontSize: 14, fontFamily: "Inter, sans-serif", outline: "none" }} />
+                  <input type="time" value={r.start} onChange={(e) => saveRoutines(routines.map((x) => x.id === r.id ? { ...x, start: e.target.value } : x))}
+                    style={{ background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 8, padding: "7px 8px", fontFamily: "Space Mono, monospace", fontSize: 12.5 }} />
+                  <input type="time" value={r.end} onChange={(e) => saveRoutines(routines.map((x) => x.id === r.id ? { ...x, end: e.target.value } : x))}
+                    style={{ background: C.surface2, color: C.text, border: `1px solid ${C.line}`, borderRadius: 8, padding: "7px 8px", fontFamily: "Space Mono, monospace", fontSize: 12.5 }} />
+                  <button onClick={() => saveRoutines(routines.filter((x) => x.id !== r.id))} className="wd-btn"
+                    style={{ background: "none", border: "none", color: C.faint, cursor: "pointer", fontSize: 18, padding: "0 4px", lineHeight: 1 }}>×</button>
+                </div>
+                <div style={{ display: "flex", gap: 5 }}>
+                  {WD_SHORT.map((w, d) => {
+                    const on = r.days.includes(d);
+                    return (
+                      <button key={d} className="wd-btn"
+                        onClick={() => saveRoutines(routines.map((x) => x.id === r.id ? { ...x, days: on ? x.days.filter((y) => y !== d) : [...x.days, d].sort() } : x))}
+                        style={{ flex: 1, fontFamily: "Space Mono, monospace", fontSize: 12, padding: "6px 0", borderRadius: 7, cursor: "pointer",
+                          border: `1px solid ${on ? C.anchorLine : C.line}`, background: on ? C.anchorBg : "transparent", color: on ? C.anchor : C.faint }}>
+                        {w}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            <button onClick={() => saveRoutines([...routines, { id: uid(), title: "Neuer Anker", days: [0], start: "09:00", end: "10:00" }])} className="wd-btn"
+              style={{ fontFamily: "Space Grotesk, sans-serif", fontWeight: 600, fontSize: 13.5, padding: "11px", borderRadius: 11, cursor: "pointer",
+                border: `1px dashed ${C.line}`, background: "transparent", color: C.dim }}>
+              + Anker hinzufügen
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
